@@ -562,14 +562,115 @@ class MySQLDatabase(MySQLUser):
         self.success('databases are never dropped by this provider; %s left in place' % self.physical_resource_id)
 
 
+grant_request_schema = {
+    "$schema": "http://json-schema.org/draft-04/schema#",
+    "type": "object",
+    "required": ["Database", "User", "Privileges", "Object"],
+    "properties": {
+        "Database": database_request_schema["properties"]["Database"],
+        # These three are interpolated into GRANT, so they are held to plain names.
+        "User": {
+            "type": "string",
+            "pattern": r"^[A-Za-z0-9_.-]{1,32}(@[A-Za-z0-9_.%-]{1,255})?$",
+            "description": "an existing user, as name or name@host (host defaults to %)"
+        },
+        "Privileges": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "pattern": r"^[A-Z_]+( [A-Z_]+)*$"},
+            "description": "privileges to grant, e.g. SELECT or REPLICATION CLIENT"
+        },
+        # Not "On": YAML 1.1 reads an On key as the boolean true.
+        "Object": {
+            "type": "string",
+            "pattern": r"^(\*\.\*|[A-Za-z0-9_$-]{1,64}\.(\*|[A-Za-z0-9_$-]{1,64}))$",
+            "description": "what to grant on: *.*, database.* or database.table"
+        }
+    }
+}
+
+
+class MySQLGrant(MySQLUser):
+    """
+    Grants privileges on one object to a user that already exists, such as a user
+    that was created by hand. It never creates the user or touches its password,
+    and fails if the user isn't there.
+
+    Grants are only ever added. Removing a privilege from the list, or deleting the
+    resource, leaves what was granted in place: revoking on delete would undo the
+    grant whenever a resource is renamed, because CloudFormation creates the new
+    resource before it deletes the old one.
+    """
+
+    def __init__(self):
+        super(MySQLGrant, self).__init__()
+        self.request_schema = grant_request_schema
+
+    @property
+    def privileges(self):
+        return ', '.join(self.get('Privileges'))
+
+    @property
+    def grant_object(self):
+        database, table = self.get('Object').split('.')
+        quote = lambda name: name if name == '*' else '`%s`' % name
+        return '%s.%s' % (quote(database), quote(table))
+
+    @property
+    def url(self):
+        return 'mysql-grant:%s:%s:%s@%s:%s' % (
+            self.host, self.port, self.mysql_user, self.mysql_user_host, self.get('Object'))
+
+    def grant(self):
+        if not self.user_exists():
+            raise ValueError("user '%s'@'%s' does not exist; this resource only grants to existing users" % (
+                self.mysql_user, self.mysql_user_host))
+        statement = 'GRANT %s ON %s TO %%s@%%s' % (self.privileges, self.grant_object)
+        log.info('%s (user %s@%s)', statement, self.mysql_user, self.mysql_user_host)
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute(statement, [self.mysql_user, self.mysql_user_host])
+        finally:
+            cursor.close()
+
+    def create(self):
+        try:
+            self.connect()
+            self.grant()
+            self.physical_resource_id = self.url
+        except Exception as e:
+            self.physical_resource_id = 'could-not-create'
+            self.fail('Failed to grant, %s' % e)
+        finally:
+            self.close()
+
+    def update(self):
+        # A new user, host or object gets a new physical id, so CloudFormation follows up
+        # with a Delete of the old one, which leaves the old grant in place.
+        try:
+            self.connect()
+            self.grant()
+            self.physical_resource_id = self.url
+        except Exception as e:
+            self.fail('Failed to update grant, %s' % e)
+        finally:
+            self.close()
+
+    def delete(self):
+        self.success('grants are never revoked by this provider; %s left in place' % self.physical_resource_id)
+
+
 provider = MySQLUser()
 database_provider = MySQLDatabase()
+grant_provider = MySQLGrant()
 
 
 def handler(request, context):
     log.info("Request received: %s", request)
     if request.get('ResourceType') == 'Custom::MySQLDatabase':
         return database_provider.handle(request, context)
+    if request.get('ResourceType') == 'Custom::MySQLGrant':
+        return grant_provider.handle(request, context)
     return provider.handle(request, context)
     
 
