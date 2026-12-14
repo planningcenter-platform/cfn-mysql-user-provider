@@ -37,6 +37,30 @@ ScreensProductionDatabase:
       PasswordParameterName: /platform/aurora/screens/database-admin-password
 ```
 
+- `Custom::MySQLGrant` grants privileges on one object (`*.*`, `database.*` or `database.table`) to a user
+  that already exists, such as one created by hand. Use it when `Custom::MySQLUser` would be wrong: that
+  resource adopts an existing user and sets its password. `Custom::MySQLGrant` never creates a user or
+  touches a password, and fails if the user isn't there. Grants are only ever added: removing a privilege
+  or deleting the resource leaves the grant in place.
+
+```yaml
+DatadogIndexStatsGrant:
+  Type: Custom::MySQLGrant
+  DeletionPolicy: Retain
+  UpdateReplacePolicy: Retain
+  Properties:
+    ServiceToken: !ImportValue cfn-mysql-user-provider-vpc-4f01e028-function
+    User: datadog
+    Privileges:
+      - SELECT
+    On: mysql.innodb_index_stats
+    Database:
+      Host: screens-production.cluster-xxxx.us-east-1.rds.amazonaws.com
+      Port: 3306
+      User: ministryadmin
+      PasswordParameterName: /platform/aurora/screens/database-admin-password
+```
+
 Example template
 
 ```yaml

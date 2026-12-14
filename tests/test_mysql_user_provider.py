@@ -43,6 +43,7 @@ def ssm(monkeypatch):
     fake.parameters[ADMIN_PARAMETER] = ROOT_PASSWORD
     monkeypatch.setattr(mysql_user_provider.provider, 'ssm', fake)
     monkeypatch.setattr(mysql_user_provider.database_provider, 'ssm', fake)
+    monkeypatch.setattr(mysql_user_provider.grant_provider, 'ssm', fake)
     # responses go to a CloudFormation pre-signed URL; the tests read the returned response instead
     monkeypatch.setattr('cfn_resource_provider.resource_provider.requests.put',
                         lambda *a, **k: type('Response', (), {'status_code': 200})())
@@ -308,3 +309,82 @@ def test_fails_when_the_pco_config_password_is_missing_deleted_or_a_placeholder(
     assert 'create it there first' in response['Reason']
     assert query("SELECT 1 FROM mysql.user WHERE user = %s", (properties['User'],)) == []
     assert ssm.puts == []
+
+
+@pytest.fixture
+def existing_user():
+    """A user made by hand, outside the provider, with a password the provider doesn't know."""
+    name = unique()
+    query("CREATE USER %s@%s IDENTIFIED BY 'set-by-hand'", (name, '%'))
+    yield name
+    query("DROP USER IF EXISTS %s@%s", (name, '%'))
+
+
+def grants_for(name, host='%'):
+    return ' '.join(row[0] for row in query("SHOW GRANTS FOR %s@%s", (name, host)))
+
+
+def grant(name, on='mysql.innodb_index_stats', privileges=('SELECT',)):
+    return {'User': name, 'Privileges': list(privileges), 'On': on, 'Database': connection()}
+
+
+def test_grants_on_one_table_to_an_existing_user_and_keeps_its_password(ssm, existing_user):
+    created = ok(handler(event('Create', grant(existing_user), 'Custom::MySQLGrant'), {}))
+
+    assert created['PhysicalResourceId'] == 'mysql-grant:%s:%d:%s@%%:mysql.innodb_index_stats' % (
+        HOST, PORT, existing_user)
+    assert 'GRANT SELECT ON `mysql`.`innodb_index_stats` TO' in grants_for(existing_user)
+    # only that table, not the rest of the mysql schema
+    assert 'ON `mysql`.*' not in grants_for(existing_user)
+    assert can_login(existing_user, 'set-by-hand')
+    assert ssm.puts == []
+
+
+def test_granting_again_is_a_no_op(ssm, existing_user):
+    properties = grant(existing_user)
+    created = ok(handler(event('Create', properties, 'Custom::MySQLGrant'), {}))
+    ok(handler(event('Create', properties, 'Custom::MySQLGrant'), {}))
+    ok(handler(event('Update', properties, 'Custom::MySQLGrant', physical_resource_id=created['PhysicalResourceId'],
+                     old_properties=properties), {}))
+
+    assert grants_for(existing_user).count('innodb_index_stats') == 1
+
+
+def test_fails_rather_than_creating_a_missing_user(ssm):
+    name = unique()
+
+    response = handler(event('Create', grant(name), 'Custom::MySQLGrant'), {})
+
+    assert response['Status'] == 'FAILED'
+    assert 'does not exist' in response['Reason']
+    assert query("SELECT 1 FROM mysql.user WHERE user = %s", (name,)) == []
+
+
+def test_deleting_or_renaming_leaves_the_grant_in_place(ssm, existing_user):
+    old = grant(existing_user)
+    created = ok(handler(event('Create', old, 'Custom::MySQLGrant'), {}))
+
+    new = grant(existing_user, on='performance_schema.*')
+    updated = ok(handler(event('Update', new, 'Custom::MySQLGrant', physical_resource_id=created['PhysicalResourceId'],
+                               old_properties=old), {}))
+    assert updated['PhysicalResourceId'].endswith(':performance_schema.*')
+    # CloudFormation then deletes the old physical id
+    ok(handler(event('Delete', old, 'Custom::MySQLGrant', physical_resource_id=created['PhysicalResourceId']), {}))
+
+    grants = grants_for(existing_user)
+    assert 'ON `mysql`.`innodb_index_stats`' in grants
+    assert 'ON `performance_schema`.*' in grants
+
+
+@pytest.mark.parametrize('properties', [
+    {'On': 'mysql.user`; DROP DATABASE mysql; --'},
+    {'On': '*.innodb_index_stats'},
+    {'Privileges': ['SELECT; DROP USER root']},
+    {'Privileges': []},
+    {'User': "datadog'@'%"},
+])
+def test_rejects_anything_but_plain_names(ssm, existing_user, properties):
+    response = handler(event('Create', {**grant(existing_user), **properties}, 'Custom::MySQLGrant'), {})
+
+    assert response['Status'] == 'FAILED'
+    assert response['Reason'].startswith('invalid resource properties'), response['Reason']
