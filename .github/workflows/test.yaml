@@ -1,0 +1,45 @@
+name: Test
+
+# Runs the providers against a real MySQL 8.0 server (Aurora MySQL 3 is
+# 8.0-compatible), the same way tests/test_mysql_user_provider.py describes
+# for running them locally. Parameter Store is faked in the tests, so this
+# needs no AWS credentials.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: password
+        ports:
+          - 8033:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ppassword"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          # the Lambda's runtime (template.yml)
+          python-version: "3.14"
+          cache: pip
+      - name: Install dependencies
+        # requirements.txt is what the Lambda ships with
+        run: pip install -r requirements.txt pytest
+      - name: Run tests
+        run: pytest tests -v
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          PYTHONPATH: src
