@@ -565,7 +565,7 @@ class MySQLDatabase(MySQLUser):
 grant_request_schema = {
     "$schema": "http://json-schema.org/draft-04/schema#",
     "type": "object",
-    "required": ["Database", "User", "Privileges", "On"],
+    "required": ["Database", "User", "Privileges", "Object"],
     "properties": {
         "Database": database_request_schema["properties"]["Database"],
         # These three are interpolated into GRANT, so they are held to plain names.
@@ -580,7 +580,8 @@ grant_request_schema = {
             "items": {"type": "string", "pattern": r"^[A-Z_]+( [A-Z_]+)*$"},
             "description": "privileges to grant, e.g. SELECT or REPLICATION CLIENT"
         },
-        "On": {
+        # Not "On": YAML 1.1 reads an On key as the boolean true.
+        "Object": {
             "type": "string",
             "pattern": r"^(\*\.\*|[A-Za-z0-9_$-]{1,64}\.(\*|[A-Za-z0-9_$-]{1,64}))$",
             "description": "what to grant on: *.*, database.* or database.table"
@@ -611,14 +612,14 @@ class MySQLGrant(MySQLUser):
 
     @property
     def grant_object(self):
-        database, table = self.get('On').split('.')
+        database, table = self.get('Object').split('.')
         quote = lambda name: name if name == '*' else '`%s`' % name
         return '%s.%s' % (quote(database), quote(table))
 
     @property
     def url(self):
         return 'mysql-grant:%s:%s:%s@%s:%s' % (
-            self.host, self.port, self.mysql_user, self.mysql_user_host, self.get('On'))
+            self.host, self.port, self.mysql_user, self.mysql_user_host, self.get('Object'))
 
     def grant(self):
         if not self.user_exists():

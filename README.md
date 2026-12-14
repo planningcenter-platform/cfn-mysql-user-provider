@@ -53,7 +53,7 @@ DatadogIndexStatsGrant:
     User: datadog
     Privileges:
       - SELECT
-    On: mysql.innodb_index_stats
+    Object: mysql.innodb_index_stats
     Database:
       Host: screens-production.cluster-xxxx.us-east-1.rds.amazonaws.com
       Port: 3306

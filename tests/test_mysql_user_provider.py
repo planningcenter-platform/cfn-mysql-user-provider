@@ -325,7 +325,7 @@ def grants_for(name, host='%'):
 
 
 def grant(name, on='mysql.innodb_index_stats', privileges=('SELECT',)):
-    return {'User': name, 'Privileges': list(privileges), 'On': on, 'Database': connection()}
+    return {'User': name, 'Privileges': list(privileges), 'Object': on, 'Database': connection()}
 
 
 def test_grants_on_one_table_to_an_existing_user_and_keeps_its_password(ssm, existing_user):
@@ -377,8 +377,8 @@ def test_deleting_or_renaming_leaves_the_grant_in_place(ssm, existing_user):
 
 
 @pytest.mark.parametrize('properties', [
-    {'On': 'mysql.user`; DROP DATABASE mysql; --'},
-    {'On': '*.innodb_index_stats'},
+    {'Object': 'mysql.user`; DROP DATABASE mysql; --'},
+    {'Object': '*.innodb_index_stats'},
     {'Privileges': ['SELECT; DROP USER root']},
     {'Privileges': []},
     {'User': "datadog'@'%"},
