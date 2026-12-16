@@ -44,6 +44,7 @@ def ssm(monkeypatch):
     monkeypatch.setattr(mysql_user_provider.provider, 'ssm', fake)
     monkeypatch.setattr(mysql_user_provider.database_provider, 'ssm', fake)
     monkeypatch.setattr(mysql_user_provider.grant_provider, 'ssm', fake)
+    monkeypatch.setattr(mysql_user_provider.explain_procedure_provider, 'ssm', fake)
     # responses go to a CloudFormation pre-signed URL; the tests read the returned response instead
     monkeypatch.setattr('cfn_resource_provider.resource_provider.requests.put',
                         lambda *a, **k: type('Response', (), {'status_code': 200})())
@@ -385,6 +386,87 @@ def test_deleting_or_renaming_leaves_the_grant_in_place(ssm, existing_user):
 ])
 def test_rejects_anything_but_plain_names(ssm, existing_user, properties):
     response = handler(event('Create', {**grant(existing_user), **properties}, 'Custom::MySQLGrant'), {})
+
+    assert response['Status'] == 'FAILED'
+    assert response['Reason'].startswith('invalid resource properties'), response['Reason']
+
+
+def explain_procedure(name, schema):
+    return {'User': name, 'Schema': schema, 'Database': connection()}
+
+
+def explain_as(user, password, schema, statement):
+    """What the Datadog agent does: switch to the query's schema, then call explain_statement there."""
+    connection = mysql.connector.connect(host=HOST, port=PORT, user=user, password=password)
+    try:
+        cursor = connection.cursor()
+        cursor.execute('USE `%s`' % schema)
+        cursor.callproc('explain_statement', [statement])
+        return [row[0] for result in cursor.stored_results() for row in result.fetchall()]
+    finally:
+        connection.close()
+
+
+def test_lets_an_existing_user_explain_queries_in_a_schema_it_cant_read(ssm, existing_user, database):
+    query('CREATE TABLE `%s`.widgets (id INT PRIMARY KEY, name TEXT)' % database)
+
+    created = ok(handler(event('Create', explain_procedure(existing_user, database),
+                               'Custom::MySQLExplainProcedure'), {}))
+
+    assert created['PhysicalResourceId'] == 'mysql-explain-procedure:%s:%d:%s:%s@%%' % (
+        HOST, PORT, database, existing_user)
+    plan = explain_as(existing_user, 'set-by-hand', database, "SELECT * FROM widgets WHERE name = 'x'")
+    assert '"table_name": "widgets"' in plan[0]
+    # EXECUTE on the procedure only: no SELECT on the app's tables
+    grants = grants_for(existing_user)
+    assert 'GRANT EXECUTE ON PROCEDURE `%s`.`explain_statement` TO' % database in grants
+    assert 'SELECT' not in grants
+    assert can_login(existing_user, 'set-by-hand')
+    assert ssm.puts == []
+
+
+def test_creating_again_keeps_an_existing_procedure(ssm, existing_user, database):
+    query("CREATE PROCEDURE `%s`.explain_statement(IN query TEXT) SELECT 'made by hand'" % database)
+    properties = explain_procedure(existing_user, database)
+
+    created = ok(handler(event('Create', properties, 'Custom::MySQLExplainProcedure'), {}))
+    ok(handler(event('Update', properties, 'Custom::MySQLExplainProcedure',
+                     physical_resource_id=created['PhysicalResourceId'], old_properties=properties), {}))
+
+    assert explain_as(existing_user, 'set-by-hand', database, 'SELECT 1') == ['made by hand']
+
+
+def test_deleting_leaves_the_procedure_and_grant(ssm, existing_user, database):
+    properties = explain_procedure(existing_user, database)
+    created = ok(handler(event('Create', properties, 'Custom::MySQLExplainProcedure'), {}))
+
+    ok(handler(event('Delete', properties, 'Custom::MySQLExplainProcedure',
+                     physical_resource_id=created['PhysicalResourceId']), {}))
+
+    assert 'EXECUTE ON PROCEDURE' in grants_for(existing_user)
+    assert query('SELECT 1 FROM information_schema.routines WHERE routine_schema = %s '
+                 "AND routine_name = 'explain_statement'", (database,)) == [(1,)]
+
+
+def test_fails_for_a_missing_schema_or_user(ssm, existing_user, database):
+    missing_schema = handler(event('Create', explain_procedure(existing_user, unique('db')),
+                                   'Custom::MySQLExplainProcedure'), {})
+    missing_user = handler(event('Create', explain_procedure(unique(), database),
+                                 'Custom::MySQLExplainProcedure'), {})
+
+    assert missing_schema['Status'] == 'FAILED' and 'does not exist' in missing_schema['Reason']
+    assert missing_user['Status'] == 'FAILED' and 'does not exist' in missing_user['Reason']
+    assert query('SELECT 1 FROM information_schema.routines WHERE routine_schema = %s', (database,)) == []
+
+
+@pytest.mark.parametrize('properties', [
+    {'Schema': 'x`.explain_statement() BEGIN END; DROP DATABASE mysql; --'},
+    {'Schema': 'a.b'},
+    {'User': "datadog'@'%"},
+])
+def test_explain_procedure_rejects_anything_but_plain_names(ssm, existing_user, database, properties):
+    response = handler(event('Create', {**explain_procedure(existing_user, database), **properties},
+                             'Custom::MySQLExplainProcedure'), {})
 
     assert response['Status'] == 'FAILED'
     assert response['Reason'].startswith('invalid resource properties'), response['Reason']
