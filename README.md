@@ -61,6 +61,29 @@ DatadogIndexStatsGrant:
       PasswordParameterName: /platform/aurora/screens/database-admin-password
 ```
 
+- `Custom::MySQLExplainProcedure` creates Datadog Database Monitoring's `explain_statement` procedure in
+  one existing schema and grants `EXECUTE` on it to a user that already exists. The Datadog agent switches
+  to a sampled query's schema and calls the procedure there to collect its execution plan. The `EXECUTE`
+  grant is what lets the agent's user switch to the schema. The procedure runs as its definer, the
+  connecting admin user, so the agent's user never needs `SELECT` on the app's tables. An existing
+  procedure is left as it is, and deleting the resource leaves the procedure and the grant in place.
+
+```yaml
+DatadogExplainProcedureScreens:
+  Type: Custom::MySQLExplainProcedure
+  DeletionPolicy: Retain
+  UpdateReplacePolicy: Retain
+  Properties:
+    ServiceToken: !ImportValue cfn-mysql-user-provider-vpc-4f01e028-function
+    Schema: screens_production
+    User: datadog
+    Database:
+      Host: screens-production.cluster-xxxx.us-east-1.rds.amazonaws.com
+      Port: 3306
+      User: ministryadmin
+      PasswordParameterName: /platform/aurora/screens/database-admin-password
+```
+
 Example template
 
 ```yaml

@@ -660,9 +660,117 @@ class MySQLGrant(MySQLUser):
         self.success('grants are never revoked by this provider; %s left in place' % self.physical_resource_id)
 
 
+explain_procedure_request_schema = {
+    "$schema": "http://json-schema.org/draft-04/schema#",
+    "type": "object",
+    "required": ["Database", "Schema", "User"],
+    "properties": {
+        "Database": database_request_schema["properties"]["Database"],
+        # Interpolated into CREATE PROCEDURE and GRANT, so held to plain names.
+        "Schema": {
+            "type": "string",
+            "pattern": r"^[A-Za-z0-9_$-]{1,64}$",
+            "description": "the existing schema to create explain_statement in"
+        },
+        "User": grant_request_schema["properties"]["User"]
+    }
+}
+
+# Datadog Database Monitoring's explain procedure, as its MySQL setup docs give it.
+# The agent switches to a query's schema (USE needs a privilege in that schema,
+# which EXECUTE on this procedure gives) and calls it there. SQL SECURITY DEFINER
+# runs the EXPLAIN as the procedure's creator, so the agent's user never needs
+# SELECT on the app's tables.
+EXPLAIN_PROCEDURE_BODY = """(IN query TEXT)
+    SQL SECURITY DEFINER
+BEGIN
+    SET @explain := CONCAT('EXPLAIN FORMAT=json ', query);
+    PREPARE stmt FROM @explain;
+    EXECUTE stmt;
+    DEALLOCATE PREPARE stmt;
+END"""
+
+
+class MySQLExplainProcedure(MySQLUser):
+    """
+    Creates Datadog's explain_statement procedure in one schema, if it isn't there,
+    and grants EXECUTE on it to a user that already exists. It is created as the
+    connecting (admin) user, who becomes its definer.
+
+    Like MySQLGrant, it only ever adds: an existing procedure is left as it is, and
+    deleting the resource leaves the procedure and the grant in place.
+    """
+
+    def __init__(self):
+        super(MySQLExplainProcedure, self).__init__()
+        self.request_schema = explain_procedure_request_schema
+
+    @property
+    def schema(self):
+        return self.get('Schema')
+
+    @property
+    def url(self):
+        return 'mysql-explain-procedure:%s:%s:%s:%s@%s' % (
+            self.host, self.port, self.schema, self.mysql_user, self.mysql_user_host)
+
+    def schema_exists(self):
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute("SELECT 1 FROM information_schema.schemata WHERE schema_name = %s", [self.schema])
+            return len(cursor.fetchall()) > 0
+        finally:
+            cursor.close()
+
+    def create_procedure(self):
+        if not self.schema_exists():
+            raise ValueError("schema '%s' does not exist" % self.schema)
+        if not self.user_exists():
+            raise ValueError("user '%s'@'%s' does not exist; this resource only grants to existing users" % (
+                self.mysql_user, self.mysql_user_host))
+        procedure = '`%s`.`explain_statement`' % self.schema
+        cursor = self.connection.cursor()
+        try:
+            log.info('CREATE PROCEDURE IF NOT EXISTS %s', procedure)
+            cursor.execute('CREATE PROCEDURE IF NOT EXISTS %s%s' % (procedure, EXPLAIN_PROCEDURE_BODY))
+            log.info('GRANT EXECUTE ON PROCEDURE %s TO %s@%s', procedure, self.mysql_user, self.mysql_user_host)
+            cursor.execute('GRANT EXECUTE ON PROCEDURE %s TO %%s@%%s' % procedure,
+                           [self.mysql_user, self.mysql_user_host])
+        finally:
+            cursor.close()
+
+    def create(self):
+        try:
+            self.connect()
+            self.create_procedure()
+            self.physical_resource_id = self.url
+        except Exception as e:
+            self.physical_resource_id = 'could-not-create'
+            self.fail('Failed to create explain procedure, %s' % e)
+        finally:
+            self.close()
+
+    def update(self):
+        # A new schema, user or host gets a new physical id, so CloudFormation follows up
+        # with a Delete of the old one, which leaves it in place.
+        try:
+            self.connect()
+            self.create_procedure()
+            self.physical_resource_id = self.url
+        except Exception as e:
+            self.fail('Failed to update explain procedure, %s' % e)
+        finally:
+            self.close()
+
+    def delete(self):
+        self.success('explain procedures are never dropped by this provider; %s left in place'
+                     % self.physical_resource_id)
+
+
 provider = MySQLUser()
 database_provider = MySQLDatabase()
 grant_provider = MySQLGrant()
+explain_procedure_provider = MySQLExplainProcedure()
 
 
 def handler(request, context):
@@ -671,6 +779,8 @@ def handler(request, context):
         return database_provider.handle(request, context)
     if request.get('ResourceType') == 'Custom::MySQLGrant':
         return grant_provider.handle(request, context)
+    if request.get('ResourceType') == 'Custom::MySQLExplainProcedure':
+        return explain_procedure_provider.handle(request, context)
     return provider.handle(request, context)
     
 
