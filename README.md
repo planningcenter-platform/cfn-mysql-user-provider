@@ -67,6 +67,9 @@ DatadogIndexStatsGrant:
   grant is what lets the agent's user switch to the schema. The procedure runs as its definer, the
   connecting admin user, so the agent's user never needs `SELECT` on the app's tables. An existing
   procedure is left as it is, and deleting the resource leaves the procedure and the grant in place.
+  For a query with no default schema, the agent calls `datadog.explain_statement` instead. Set
+  `CreateSchema: true` to create that `datadog` schema first. Leave it off for an app's schema, so a
+  misspelled name fails.
 
 ```yaml
 DatadogExplainProcedureScreens:
@@ -76,6 +79,20 @@ DatadogExplainProcedureScreens:
   Properties:
     ServiceToken: !ImportValue cfn-mysql-user-provider-vpc-4f01e028-function
     Schema: screens_production
+    User: datadog
+    Database:
+      Host: screens-production.cluster-xxxx.us-east-1.rds.amazonaws.com
+      Port: 3306
+      User: ministryadmin
+      PasswordParameterName: /platform/aurora/screens/database-admin-password
+DatadogFQExplainProcedureScreens:
+  Type: Custom::MySQLExplainProcedure
+  DeletionPolicy: Retain
+  UpdateReplacePolicy: Retain
+  Properties:
+    ServiceToken: !ImportValue cfn-mysql-user-provider-vpc-4f01e028-function
+    Schema: datadog
+    CreateSchema: true
     User: datadog
     Database:
       Host: screens-production.cluster-xxxx.us-east-1.rds.amazonaws.com
