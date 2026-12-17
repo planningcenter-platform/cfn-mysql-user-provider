@@ -459,6 +459,28 @@ def test_fails_for_a_missing_schema_or_user(ssm, existing_user, database):
     assert query('SELECT 1 FROM information_schema.routines WHERE routine_schema = %s', (database,)) == []
 
 
+def test_creates_the_shared_schema_only_when_asked(ssm, existing_user):
+    schema = unique('dd')
+    try:
+        created = ok(handler(event('Create', {**explain_procedure(existing_user, schema), 'CreateSchema': 'true'},
+                                   'Custom::MySQLExplainProcedure'), {}))
+
+        assert created['PhysicalResourceId'] == 'mysql-explain-procedure:%s:%d:%s:%s@%%' % (
+            HOST, PORT, schema, existing_user)
+        # What the agent does for a query with no default schema: call the procedure by its full name.
+        connection = mysql.connector.connect(host=HOST, port=PORT, user=existing_user, password='set-by-hand')
+        try:
+            cursor = connection.cursor()
+            cursor.callproc('%s.explain_statement' % schema, ['SELECT * FROM performance_schema.global_status'])
+            plan = [row[0] for result in cursor.stored_results() for row in result.fetchall()]
+        finally:
+            connection.close()
+        assert '"table_name": "global_status"' in plan[0]
+        assert 'GRANT EXECUTE ON PROCEDURE `%s`.`explain_statement` TO' % schema in grants_for(existing_user)
+    finally:
+        query('DROP DATABASE IF EXISTS `%s`' % schema)
+
+
 @pytest.mark.parametrize('properties', [
     {'Schema': 'x`.explain_statement() BEGIN END; DROP DATABASE mysql; --'},
     {'Schema': 'a.b'},

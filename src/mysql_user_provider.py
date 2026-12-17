@@ -666,11 +666,17 @@ explain_procedure_request_schema = {
     "required": ["Database", "Schema", "User"],
     "properties": {
         "Database": database_request_schema["properties"]["Database"],
-        # Interpolated into CREATE PROCEDURE and GRANT, so held to plain names.
+        # Interpolated into CREATE DATABASE, CREATE PROCEDURE and GRANT, so held to plain names.
         "Schema": {
             "type": "string",
             "pattern": r"^[A-Za-z0-9_$-]{1,64}$",
-            "description": "the existing schema to create explain_statement in"
+            "description": "the schema to create explain_statement in"
+        },
+        "CreateSchema": {
+            "type": "boolean",
+            "default": False,
+            "description": "create the schema if it doesn't exist, for Datadog's own `datadog` schema; "
+                           "leave it off for an app's schema, so a misspelled name fails"
         },
         "User": grant_request_schema["properties"]["User"]
     }
@@ -695,7 +701,9 @@ class MySQLExplainProcedure(MySQLUser):
     """
     Creates Datadog's explain_statement procedure in one schema, if it isn't there,
     and grants EXECUTE on it to a user that already exists. It is created as the
-    connecting (admin) user, who becomes its definer.
+    connecting (admin) user, who becomes its definer. With CreateSchema it also
+    creates the schema, for the shared `datadog` schema the agent falls back to for
+    queries with no default schema.
 
     Like MySQLGrant, it only ever adds: an existing procedure is left as it is, and
     deleting the resource leaves the procedure and the grant in place.
@@ -708,6 +716,10 @@ class MySQLExplainProcedure(MySQLUser):
     @property
     def schema(self):
         return self.get('Schema')
+
+    @property
+    def create_schema(self):
+        return self.get('CreateSchema', False)
 
     @property
     def url(self):
@@ -723,6 +735,13 @@ class MySQLExplainProcedure(MySQLUser):
             cursor.close()
 
     def create_procedure(self):
+        if self.create_schema and not self.schema_exists():
+            cursor = self.connection.cursor()
+            try:
+                log.info('CREATE DATABASE IF NOT EXISTS `%s`', self.schema)
+                cursor.execute('CREATE DATABASE IF NOT EXISTS `%s`' % self.schema)
+            finally:
+                cursor.close()
         if not self.schema_exists():
             raise ValueError("schema '%s' does not exist" % self.schema)
         if not self.user_exists():
